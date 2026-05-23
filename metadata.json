@@ -1,0 +1,6 @@
+{
+  "name": "StudySphere",
+  "description": "A collaborative deep-work study platform for students worldwide with synchronized focus rooms, gamified XP and streak tracking, productivity statistics, and virtual study ambience.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
