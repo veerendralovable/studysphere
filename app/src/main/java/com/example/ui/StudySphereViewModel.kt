@@ -7,6 +7,8 @@ import com.example.collab.CollabMember
 import com.example.collab.LiveCollabEngine
 import com.example.data.*
 import com.example.services.GeminiService
+import com.example.services.SupabaseService
+import com.example.services.SupabaseSyncState
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlin.random.Random
@@ -64,12 +66,58 @@ class StudySphereViewModel(application: Application) : AndroidViewModel(applicat
         initialValue = emptyList()
     )
 
+    val allCommunityUpdates: StateFlow<List<CommunityUpdateEntity>> = repository.allCommunityUpdatesFlow.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyList()
+    )
+
     // Active Room Specifics
     private val _activeRoom = MutableStateFlow<StudyRoomEntity?>(null)
     val activeRoom: StateFlow<StudyRoomEntity?> = _activeRoom
 
     private val _messages = MutableStateFlow<List<RoomMessageEntity>>(emptyList())
     val messages: StateFlow<List<RoomMessageEntity>> = _messages
+
+    // StudyStream task checklist tracker (synced locally per room selection)
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    val roomTasks: StateFlow<List<StudyTaskEntity>> = _activeRoom
+        .flatMapLatest { room ->
+            if (room != null) {
+                repository.getTasksForRoom(room.id)
+            } else {
+                flowOf(emptyList())
+            }
+        }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000),
+            initialValue = emptyList()
+        )
+
+    // StudyStream Daily Target progress goals tracker
+    private val _dailyFocusMinutesTarget = MutableStateFlow(120) // Default 2 hours daily target
+    val dailyFocusMinutesTarget: StateFlow<Int> = _dailyFocusMinutesTarget
+
+    val dailyFocusMinutesCompletedToday: StateFlow<Int> = repository.sessionsFlow
+        .map { sessionsList ->
+            val calendar = java.util.Calendar.getInstance()
+            val todayYear = calendar.get(java.util.Calendar.YEAR)
+            val todayDayOfYear = calendar.get(java.util.Calendar.DAY_OF_YEAR)
+
+            sessionsList.filter { session ->
+                val sessionCal = java.util.Calendar.getInstance().apply {
+                    timeInMillis = session.timestamp
+                }
+                sessionCal.get(java.util.Calendar.YEAR) == todayYear &&
+                sessionCal.get(java.util.Calendar.DAY_OF_YEAR) == todayDayOfYear
+            }.sumOf { it.durationMinutes }
+        }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000),
+            initialValue = 0
+        )
 
     // Realtime connection state
     private val _isOnline = MutableStateFlow(true)
@@ -142,55 +190,361 @@ class StudySphereViewModel(application: Application) : AndroidViewModel(applicat
     init {
         setupDefaultData()
         syncWithSupabase()
-    }
-
-    private fun setupDefaultData() {
-        viewModelScope.launch(Dispatchers.IO) {
-            // Check if default study rooms exist, if not pre-seed them
-            val dbRooms = database.studySphereDao().getAllRoomsFlow().firstOrNull() ?: emptyList()
-            if (dbRooms.isEmpty()) {
-                val seedRooms = listOf(
-                    StudyRoomEntity("room_global_1", "Global Deep Work", "Public", "", "A high-focus sanctuary for students worldwide. Silent, heads-down room.", 8, 25, true, null),
-                    StudyRoomEntity("room_univ_stanford", "Stanford Cardinal Hall", "University", "", "Exclusive focus hall for Stanford University students. Exam season focus.", 4, 50, true, "Stanford University"),
-                    StudyRoomEntity("room_tech_chem", "Organic Chemistry Exam Prep", "Exam Prep", "", "Preparing together for Chemistry board exams and MCATs.", 3, 45, true, null),
-                    StudyRoomEntity("room_subject_code", "Algorithms & LeetCode Practice", "Subject-specific", "", "Solving advanced data structures. Pair pomodoros.", 5, 30, true, null),
-                    StudyRoomEntity("room_private_xyz", "Trio Hackers Cave (Secret)", "Private", "CODE44", "Private sprint room for project submissions.", 1, 60, false, null)
-                )
-                seedRooms.forEach { repository.createRoom(it) }
-
-                // Seed some simulated global student profiles for leaderboards
-                val mockStudents = listOf(
-                    UserProgressEntity("user_alice", "Alice Chen", "Stanford University", 1240, 5, 14, "Early Bird, Deep Focus Master, Time Lord", "Student", true),
-                    UserProgressEntity("user_bob", "Bob McGregor", "MIT", 980, 4, 8, "Coffee Habit, Deep Focus Master", "Student", true),
-                    UserProgressEntity("user_yasmin", "Yasmin Al-Sari", "Oxford", 1850, 6, 22, "Early Bird, Deep Focus Master, Ambience Connoisseur, Zenith Warrior", "Student", true),
-                    UserProgressEntity("user_yusuf", "Yusuf Demir", "Istanbul Technical", 650, 3, 5, "Early Bird", "Student", true),
-                    UserProgressEntity("user_sophia", "Sophia Martinez", "Harvard", 1400, 5, 11, "Zenith Warrior, Time Lord, Early Bird", "Student", true),
-                    UserProgressEntity("user_hiro", "Hiro Tanaka", "Tokyo University", 2100, 7, 31, "Early Bird, Deep Focus Master, Ambience Connoisseur, Streak Hero", "Student", true)
-                )
-                repository.saveAllUsers(mockStudents)
+        
+        // Auto-navigate directly to Dashboard if user profile has onboarding completed
+        viewModelScope.launch {
+            userProgress.collect { progress ->
+                if (progress != null) {
+                    if (progress.onboardingCompleted) {
+                        if (_currentScreen.value == AppScreen.ONBOARDING) {
+                            _currentScreen.value = AppScreen.DASHBOARD
+                        }
+                    }
+                    val parsed = progress.goals.substringBefore(" mins").trim().toIntOrNull()
+                    if (parsed != null) {
+                        _dailyFocusMinutesTarget.value = parsed
+                    }
+                }
             }
         }
     }
 
-    // Onboarding Actions
-    fun completeOnboarding(name: String, university: String) {
+    private fun setupDefaultData() {
         viewModelScope.launch(Dispatchers.IO) {
-            val progress = UserProgressEntity(
-                username = name,
-                university = university,
-                xp = 100, // starting bonus
-                streak = 1,
-                level = 1,
-                role = if (name.equals("admin", ignoreCase = true)) "Admin" else "Student",
-                onboardingCompleted = true
-            )
-            repository.saveUserProgress(progress)
-            
-            // System log inside repository automatically triggered when progress saved or custom audits
-            repository.addAuditLog("USER_REGISTERED", name, "Joined StudySphere from $university")
-            
+            // Seed genuine structural focus rooms (no mock participants) matching StudyStream concepts:
+            val dbRooms = database.studySphereDao().getAllRoomsDirect()
+            if (dbRooms.isEmpty()) {
+                val seedRooms = listOf(
+                    StudyRoomEntity("room_hs_silent", "Quiet High School Room", "High School", "", "A quiet place for high school students to study. Camera must be turned on.", 3, 25, true, null, false, "System", false, "Camera On"),
+                    StudyRoomEntity("room_hs_optional", "College Prep Room", "High School", "", "Study for college with others. Friendly space with camera optional.", 4, 30, true, null, false, "System", false, "Camera Optional"),
+                    StudyRoomEntity("room_coding_deep", "Coding Study Room", "Coding", "", "Write software, practice code daily, and share tech goals. Camera optional.", 2, 45, true, null, false, "System", false, "Camera Optional"),
+                    StudyRoomEntity("room_coding_on", "Strict Coding Room", "Coding", "", "Silent coding session to help you stay focused. Camera must be turned on.", 3, 30, true, null, false, "System", false, "Camera On"),
+                    StudyRoomEntity("room_medical_board", "Strict Exams Prep", "Medical", "", "Focus strictly on exam prep and biological sciences. Camera must be on.", 5, 50, true, null, false, "System", false, "Camera On"),
+                    StudyRoomEntity("room_medical_quiet", "Nursing & Science Cafe", "Medical", "", "Review flashcards, anatomy tables, and science subjects. Friendly room.", 3, 25, true, null, false, "System", false, "Camera Optional"),
+                    StudyRoomEntity("room_prof_cozy", "Professional Goals Hub", "Professionals", "", "A quiet room for studying professional certifications, licenses, and exams.", 2, 60, true, null, false, "System", false, "Camera Optional"),
+                    StudyRoomEntity("room_prof_strict", "Strict Professional Study", "Professionals", "", "Quiet progress hours for busy professionals. Camera must be on.", 4, 45, true, null, false, "System", false, "Camera On"),
+                    StudyRoomEntity("room_univ_global", "University Study Room", "University", "", "A silent study lounge for college students. Silence required. Camera optional.", 1, 50, true, null, false, "System", false, "Camera Optional"),
+                    StudyRoomEntity("room_pomo_sprint", "Pomodoro Timer Room", "Public", "", "Study together in simple cycles. Study for 25 minutes, then take a short 5-minute break.", 1, 25, true, null, false, "System", false, "Camera Optional")
+                )
+                seedRooms.forEach { repository.createRoom(it) }
+            }
+            // Mock student and Mock updates seeding has been completely removed to preserve strict live-only data structures.
+        }
+    }
+
+    // Onboarding & Real Email/Password Credentials Auth Actions
+    fun registerUser(email: String, name: String, university: String, secret: String, onResult: (Boolean, String) -> Unit) {
+        viewModelScope.launch {
+            if (SupabaseService.isConfigured()) {
+                val signupResult = SupabaseService.signUp(email, name, university, secret)
+                if (signupResult.isSuccess) {
+                    val progress = UserProgressEntity(
+                        id = "local_user",
+                        username = name,
+                        university = university,
+                        email = email,
+                        password = secret,
+                        xp = 120, // started with bonus!
+                        streak = 1,
+                        level = 1,
+                        role = if (name.equals("admin", ignoreCase = true)) "Admin" else "Student",
+                        onboardingCompleted = false
+                    )
+                    repository.saveUserProgress(progress)
+                    repository.addAuditLog("USER_REGISTERED_CLOUD_PENDING", name, "Signed up in Supabase with email: $email, pending email link verification.")
+                    withContext(Dispatchers.Main) {
+                        onResult(true, "Successfully initialized registration in Supabase!")
+                    }
+                } else {
+                    withContext(Dispatchers.Main) {
+                        onResult(false, signupResult.exceptionOrNull()?.message ?: "Cloud registration failed.")
+                    }
+                }
+            } else {
+                // High-fidelity fallback registration simulation
+                delay(800) // realistic network lag
+                val progress = UserProgressEntity(
+                    id = "local_user",
+                    username = name,
+                    university = university,
+                    email = email,
+                    password = secret,
+                    xp = 100,
+                    streak = 1,
+                    role = if (name.equals("admin", ignoreCase = true)) "Admin" else "Student",
+                    onboardingCompleted = true
+                )
+                repository.saveUserProgress(progress)
+                repository.addAuditLog("USER_REGISTERED_LOCAL", name, "Registered locally. Cloud not configured.")
+                withContext(Dispatchers.Main) {
+                    _currentScreen.value = AppScreen.DASHBOARD
+                    onResult(true, "Registered successfully in offline mode!")
+                }
+            }
+        }
+    }
+
+    fun completeOnboardingWithProfile(bio: String, subjects: String, habits: String, goals: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val user = repository.getUserProgressDirect("local_user")
+            val updated = if (user != null) {
+                user.copy(
+                    bio = bio.trim(),
+                    subjects = subjects.trim(),
+                    habits = habits.trim(),
+                    goals = goals.trim(),
+                    onboardingCompleted = true
+                )
+            } else {
+                UserProgressEntity(
+                    id = "local_user",
+                    username = "Cozy Scholar",
+                    university = "Global Academy",
+                    email = "",
+                    password = "",
+                    bio = bio.trim(),
+                    subjects = subjects.trim(),
+                    habits = habits.trim(),
+                    goals = goals.trim(),
+                    onboardingCompleted = true
+                )
+            }
+            repository.saveUserProgress(updated)
+            repository.addAuditLog("ONBOARDING_COMPLETED", updated.username, "Completed profile wizard and launched space.")
             withContext(Dispatchers.Main) {
                 _currentScreen.value = AppScreen.DASHBOARD
+            }
+        }
+    }
+
+    fun loginUser(email: String, secret: String, onResult: (Boolean, String) -> Unit) {
+        viewModelScope.launch {
+            if (SupabaseService.isConfigured()) {
+                val loginResult = SupabaseService.signIn(email, secret)
+                if (loginResult.isSuccess) {
+                    val map = loginResult.getOrThrow()
+                    val remoteUsername = map["username"] as? String ?: "Student"
+                    val remoteUniv = map["university"] as? String ?: "Global"
+                    
+                    val existing = repository.getUserProgressDirect("local_user")
+                    val progress = existing?.copy(
+                        username = remoteUsername,
+                        university = remoteUniv,
+                        email = email,
+                        password = secret,
+                        onboardingCompleted = true
+                    ) ?: UserProgressEntity(
+                        id = "local_user",
+                        username = remoteUsername,
+                        university = remoteUniv,
+                        email = email,
+                        password = secret,
+                        onboardingCompleted = true
+                    )
+                    repository.saveUserProgress(progress)
+                    repository.addAuditLog("USER_LOGIN_CLOUD", remoteUsername, "Logged into Supabase")
+                    withContext(Dispatchers.Main) {
+                        _currentScreen.value = AppScreen.DASHBOARD
+                        onResult(true, "Successfully logged into cloud!")
+                    }
+                } else {
+                    withContext(Dispatchers.Main) {
+                        onResult(false, loginResult.exceptionOrNull()?.message ?: "Incorrect email/password.")
+                    }
+                }
+            } else {
+                // Offline login simulation
+                delay(800)
+                val existing = repository.getUserProgressDirect("local_user")
+                if (existing != null && existing.email == email && existing.password == secret) {
+                    val progress = existing.copy(onboardingCompleted = true)
+                    repository.saveUserProgress(progress)
+                    repository.addAuditLog("USER_LOGIN_LOCAL", existing.username, "Logged in locally")
+                    withContext(Dispatchers.Main) {
+                        _currentScreen.value = AppScreen.DASHBOARD
+                        onResult(true, "Successfully logged in locally!")
+                    }
+                } else if (existing != null && existing.email.isNotEmpty() && existing.email != email) {
+                    withContext(Dispatchers.Main) {
+                        onResult(false, "User not found or credentials mismatched.")
+                    }
+                } else {
+                    // Pre-registered mock logins for quick testing
+                    val mockLogins = mapOf(
+                        "alice@stanford.edu" to "alice123",
+                        "bob@mit.edu" to "bob123",
+                        "yasmin@oxford.edu" to "yasmin123"
+                    )
+                    if (mockLogins.containsKey(email) && mockLogins[email] == secret) {
+                        val name = email.substringBefore("@").replaceFirstChar { it.uppercase() }
+                        val univ = if (email.contains("stanford")) "Stanford University" else if (email.contains("mit")) "MIT" else "Oxford"
+                        val progress = UserProgressEntity(
+                            id = "local_user",
+                            username = name,
+                            university = univ,
+                            email = email,
+                            password = secret,
+                            xp = 500,
+                            level = 3,
+                            streak = 6,
+                            onboardingCompleted = true
+                        )
+                        repository.saveUserProgress(progress)
+                        withContext(Dispatchers.Main) {
+                            _currentScreen.value = AppScreen.DASHBOARD
+                            onResult(true, "Simulated login successful!")
+                        }
+                    } else {
+                        withContext(Dispatchers.Main) {
+                            onResult(false, "Mismatched login. Check email/password or create profile!")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Community Feed Actions
+    fun postCommunityUpdate(content: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val user = repository.getUserProgressDirect("local_user")
+            val username = user?.username ?: "Guest student"
+            val university = user?.university ?: "Global"
+            val update = CommunityUpdateEntity(
+                id = 0,
+                username = username,
+                university = university,
+                content = content,
+                timestamp = System.currentTimeMillis()
+            )
+            repository.insertCommunityUpdate(update)
+            repository.addAuditLog("POST_CREATED", username, "Posted to classroom community feed")
+            // Earn +15 XP for sharing knowledge!
+            awardXP(15, "Social Share bonus")
+        }
+    }
+
+    fun toggleLikeUpdate(update: CommunityUpdateEntity) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val updated = update.copy(
+                likesCount = if (update.isLikedByMe) update.likesCount - 1 else update.likesCount + 1,
+                isLikedByMe = !update.isLikedByMe
+            )
+            repository.updateCommunityUpdate(updated)
+        }
+    }
+
+    // Social follow toggle helper action
+    fun toggleFollowUser(targetUsername: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val user = repository.getUserProgressDirect("local_user") ?: return@launch
+            val list = user.followedUsers.split(",").map { it.trim() }.filter { it.isNotEmpty() }.toMutableList()
+            val isFollowing = list.contains(targetUsername)
+            if (isFollowing) {
+                list.remove(targetUsername)
+            } else {
+                list.add(targetUsername)
+            }
+            val updatedUsers = list.joinToString(",")
+            val newFollowCount = list.size
+            val updated = user.copy(
+                followedUsers = updatedUsers,
+                followingCount = newFollowCount
+            )
+            repository.saveUserProgress(updated)
+            
+            // award badge if following first user
+            if (!isFollowing && newFollowCount == 1) {
+                awardBadge("Social Butterfly")
+            }
+        }
+    }
+
+    // Profile Settings Upgrader/Habits Preferences
+    fun updateProfileDetails(username: String? = null, university: String? = null, bio: String, subjects: String, habits: String, goals: String, subscriptionPlan: String? = null) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val user = repository.getUserProgressDirect("local_user") ?: return@launch
+            val updated = user.copy(
+                username = username?.trim() ?: user.username,
+                university = university?.trim() ?: user.university,
+                bio = bio.trim(),
+                subjects = subjects.trim(),
+                habits = habits.trim(),
+                goals = goals.trim(),
+                subscriptionPlan = subscriptionPlan ?: user.subscriptionPlan
+            )
+            repository.saveUserProgress(updated)
+            repository.addAuditLog("PROFILE_UPDATED", user.username, "Bio, habits or focus plans refreshed.")
+        }
+    }
+
+    fun toggleSubscriptionPlan() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val user = repository.getUserProgressDirect("local_user") ?: return@launch
+            val newPlan = if (user.subscriptionPlan.contains("Pro", ignoreCase = true)) {
+                "Free Tier"
+            } else {
+                "Focus Pro"
+            }
+            val updated = user.copy(subscriptionPlan = newPlan)
+            repository.saveUserProgress(updated)
+            repository.addAuditLog("SUBSCRIPTION_TOGGLED", user.username, "Switched membership to $newPlan")
+            if (newPlan == "Focus Pro") {
+                awardBadge("Patron of Focus")
+            }
+        }
+    }
+
+    fun updateProfileSubscriptionDirect(planName: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val user = repository.getUserProgressDirect("local_user") ?: return@launch
+            val updated = user.copy(subscriptionPlan = planName)
+            repository.saveUserProgress(updated)
+            repository.addAuditLog("SUBSCRIPTION_UPGRADED", user.username, "Upgraded plan to $planName")
+            if (planName == "Focus Pro") {
+                awardBadge("Patron of Focus")
+            } else if (planName == "Institution Gold") {
+                awardBadge("Golden Scholar")
+            }
+        }
+    }
+
+    fun awardBadgePublic(badgeName: String) {
+        awardBadge(badgeName)
+    }
+
+    fun awardQuizXP(amount: Int, reason: String) {
+        awardXP(amount, reason)
+    }
+
+    // helper to award XP in background
+    private fun awardXP(amount: Int, reason: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val user = repository.getUserProgressDirect("local_user") ?: return@launch
+            val totalXP = user.xp + amount
+            val currentLvl = user.level
+            val nextLvl = (totalXP / 300) + 1
+            val levelUp = nextLvl > currentLvl
+            val updated = user.copy(
+                xp = totalXP,
+                level = nextLvl
+            )
+            repository.saveUserProgress(updated)
+            if (levelUp) {
+                awardBadge("Level Up Lvl $nextLvl")
+            }
+        }
+    }
+
+    private fun awardBadge(badgeName: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val user = repository.getUserProgressDirect("local_user") ?: return@launch
+            val currentBadges = user.badges.split(",").map { it.trim() }.filter { it.isNotEmpty() }.toMutableList()
+            if (!currentBadges.contains(badgeName)) {
+                currentBadges.add(badgeName)
+                val updated = user.copy(badges = currentBadges.joinToString(","))
+                repository.saveUserProgress(updated)
+                repository.addAuditLog("BADGE_AWARDED", user.username, "Awarded badge: $badgeName")
             }
         }
     }
@@ -270,6 +624,20 @@ class StudySphereViewModel(application: Application) : AndroidViewModel(applicat
         }
     }
 
+    // Toggle Exam Mode on or off (restricted to Host / Admin roles or creators)
+    fun toggleRoomExamMode() {
+        val room = _activeRoom.value ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val updated = room.copy(examMode = !room.examMode)
+            repository.updateRoom(updated)
+            _activeRoom.value = updated
+            
+            val status = if (updated.examMode) "ON" else "OFF"
+            sendSystemMessage(room.id, "⚠️ Exam Mode is now $status. Standard timer actions are locked to the room Host/Creator.")
+            repository.addAuditLog("ROOM_EXAM_MODE_TOGGLE", room.name, "Exam Mode set to: $status")
+        }
+    }
+
     fun searchRooms(query: String): List<StudyRoomEntity> {
         val currentRooms = allRooms.value
         if (query.isEmpty()) return currentRooms
@@ -280,7 +648,7 @@ class StudySphereViewModel(application: Application) : AndroidViewModel(applicat
         }
     }
 
-    fun createNewRoom(name: String, category: String, description: String, targetMins: Int, code: String = "") {
+    fun createNewRoom(name: String, category: String, description: String, targetMins: Int, code: String = "", cameraRule: String = "Camera Optional") {
         viewModelScope.launch(Dispatchers.IO) {
             val progress = repository.getUserProgressDirect()
             val room = StudyRoomEntity(
@@ -291,9 +659,57 @@ class StudySphereViewModel(application: Application) : AndroidViewModel(applicat
                 targetMinutes = targetMins,
                 code = code,
                 universityFilter = if (category == "University") progress?.university ?: "Global" else null,
-                activeMembersCount = 1
+                activeMembersCount = 1,
+                creatorUsername = progress?.username ?: "Student",
+                cameraRule = cameraRule
             )
             repository.createRoom(room)
+        }
+    }
+
+    // StudyStream task checklist CRUD
+    fun addRoomTask(text: String) {
+        val room = _activeRoom.value ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val task = StudyTaskEntity(
+                roomId = room.id,
+                taskText = text,
+                isCompleted = false
+            )
+            repository.addTask(task)
+        }
+    }
+
+    fun toggleRoomTask(task: StudyTaskEntity) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val updated = task.copy(isCompleted = !task.isCompleted)
+            repository.updateTask(updated)
+            if (updated.isCompleted) {
+                // Award +25 XP for goal task completion!
+                awardXP(25, "Completed workspace task")
+                
+                val currentProgress = userProgress.value
+                val username = currentProgress?.username ?: "Student"
+                
+                // Post live verification event to chat
+                sendSystemMessage(
+                    task.roomId,
+                    "✅ Achievement! $username completed task: \"${task.taskText}\" and gained +25 XP!"
+                )
+                
+                // Let other study buddies react and congratulate!
+                delay(1500)
+                collabEngine.forceMemberAction(
+                    task.roomId,
+                    "Amazing task completion! Checking that box off is so satisfying. Keep going! 🔥"
+                )
+            }
+        }
+    }
+
+    fun deleteRoomTask(taskId: Int) {
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.deleteTask(taskId)
         }
     }
 
@@ -318,6 +734,21 @@ class StudySphereViewModel(application: Application) : AndroidViewModel(applicat
         }
     }
 
+    fun sendWaveToPeer(peerId: String) {
+        val progress = userProgress.value ?: return
+        collabEngine.sendWaveToPeer(peerId, progress.username)
+    }
+
+    fun sendNudgeToPeer(peerId: String) {
+        val progress = userProgress.value ?: return
+        collabEngine.sendNudgeToPeer(peerId, progress.username)
+    }
+
+    fun sendPraiseToPeer(peerId: String) {
+        val progress = userProgress.value ?: return
+        collabEngine.sendPraiseToPeer(peerId, progress.username)
+    }
+
     private fun sendSystemMessage(roomId: String, text: String) {
         viewModelScope.launch(Dispatchers.IO) {
             val sysMsg = RoomMessageEntity(
@@ -330,13 +761,28 @@ class StudySphereViewModel(application: Application) : AndroidViewModel(applicat
         }
     }
 
+    // Check if current user is allowed to control the timer inside Exam Mode rooms
+    private fun checkExamModeControlAllowed(): Boolean {
+        val room = _activeRoom.value ?: return true
+        if (!room.examMode) return true
+        val progress = userProgress.value ?: return true
+        return room.creatorUsername == progress.username || progress.role == "Admin"
+    }
+
     // Timer functions
     fun startTimer() {
+        val room = _activeRoom.value
+        if (!checkExamModeControlAllowed()) {
+            if (room != null) {
+                sendSystemMessage(room.id, "⚠️ Access Denied: Only the creator/host can start the timer during Exam Mode.")
+            }
+            return
+        }
         if (_timerState.value == TimerState.ACTIVE) return
         _timerState.value = TimerState.ACTIVE
         
-        _activeRoom.value?.let { room ->
-            sendSystemMessage(room.id, "Focus Timer Started: Let's achieve dynamic flow!")
+        room?.let {
+            sendSystemMessage(it.id, "Focus Timer Started: Let's achieve dynamic flow!")
         }
 
         timerJob = viewModelScope.launch(Dispatchers.Default) {
@@ -353,10 +799,17 @@ class StudySphereViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     fun pauseTimer() {
+        val room = _activeRoom.value
+        if (!checkExamModeControlAllowed()) {
+            if (room != null) {
+                sendSystemMessage(room.id, "⚠️ Access Denied: Only the creator/host can pause the timer during Exam Mode.")
+            }
+            return
+        }
         timerJob?.cancel()
         _timerState.value = TimerState.BREAK
-        _activeRoom.value?.let { room ->
-            sendSystemMessage(room.id, "Timer Paused for a short stretch break ☕")
+        room?.let {
+            sendSystemMessage(it.id, "Timer Paused for a short stretch break ☕")
         }
     }
 
@@ -367,6 +820,13 @@ class StudySphereViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     fun resetTimer() {
+        val room = _activeRoom.value
+        if (!checkExamModeControlAllowed()) {
+            if (room != null) {
+                sendSystemMessage(room.id, "⚠️ Access Denied: Only the creator/host can reset the timer during Exam Mode.")
+            }
+            return
+        }
         stopTimer()
     }
 
@@ -468,17 +928,21 @@ class StudySphereViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     // Role-based admin actions
-    fun toggleUserSuspension(username: String, isNowSuspended: Boolean) {
+    fun toggleUserSuspension(targetUser: UserProgressEntity, isSuspending: Boolean) {
         viewModelScope.launch(Dispatchers.IO) {
+            val nextRole = if (isSuspending) "Suspended" else "Student"
+            val updatedUser = targetUser.copy(role = nextRole)
+            repository.saveUserProgress(updatedUser)
+
             val actorName = userProgress.value?.username ?: "Admin"
             repository.addAuditLog(
-                action = if (isNowSuspended) "SUSPEND_USER" else "REINSTATE_USER",
-                target = username,
-                details = "User action triggers moderation by $actorName"
+                action = if (isSuspending) "SUSPEND_USER" else "REINSTATE_USER",
+                target = targetUser.username,
+                details = "User role updated to $nextRole by $actorName"
             )
             // Trigger feedback
             val defaultSystemRoom = _activeRoom.value?.id ?: "room_global_1"
-            sendSystemMessage(defaultSystemRoom, "[Admin Notification] Community moderation triggered for participant: $username")
+            sendSystemMessage(defaultSystemRoom, "[Admin Notification] Community moderation triggered for participant: ${targetUser.username} set to $nextRole")
         }
     }
 

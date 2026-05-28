@@ -30,6 +30,9 @@ interface StudySphereDao {
     @Query("SELECT * FROM study_rooms WHERE isSystemDeleted = 0")
     fun getAllRoomsFlow(): Flow<List<StudyRoomEntity>>
 
+    @Query("SELECT * FROM study_rooms WHERE isSystemDeleted = 0")
+    suspend fun getAllRoomsDirect(): List<StudyRoomEntity>
+
     @Query("SELECT * FROM study_rooms WHERE id = :roomId LIMIT 1")
     suspend fun getRoomById(roomId: String): StudyRoomEntity?
 
@@ -46,6 +49,9 @@ interface StudySphereDao {
     @Query("SELECT * FROM room_messages WHERE roomId = :roomId ORDER BY timestamp ASC")
     fun getMessagesForRoomFlow(roomId: String): Flow<List<RoomMessageEntity>>
 
+    @Query("SELECT * FROM room_messages WHERE roomId = :roomId ORDER BY timestamp ASC")
+    suspend fun getMessagesForRoomDirect(roomId: String): List<RoomMessageEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertMessage(message: RoomMessageEntity)
 
@@ -56,6 +62,9 @@ interface StudySphereDao {
     @Query("SELECT * FROM productivity_sessions ORDER BY timestamp DESC")
     fun getProductivitySessionsFlow(): Flow<List<ProductivitySessionEntity>>
 
+    @Query("SELECT * FROM productivity_sessions ORDER BY timestamp DESC")
+    suspend fun getProductivitySessionsDirect(): List<ProductivitySessionEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertSession(session: ProductivitySessionEntity)
 
@@ -65,4 +74,33 @@ interface StudySphereDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertAuditLog(log: AdminAuditLogEntity)
+
+    // --- Community Updates Queries ---
+    @Query("SELECT * FROM community_updates ORDER BY timestamp DESC")
+    fun getAllCommunityUpdatesFlow(): Flow<List<CommunityUpdateEntity>>
+
+    @Query("SELECT * FROM community_updates ORDER BY timestamp DESC")
+    suspend fun getAllCommunityUpdatesDirect(): List<CommunityUpdateEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertCommunityUpdate(update: CommunityUpdateEntity)
+
+    @Update
+    suspend fun updateCommunityUpdate(update: CommunityUpdateEntity)
+
+    // --- Study Tasks Queries ---
+    @Query("SELECT * FROM study_tasks WHERE roomId = :roomId ORDER BY timestamp ASC")
+    fun getTasksForRoomFlow(roomId: String): Flow<List<StudyTaskEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertTask(task: StudyTaskEntity)
+
+    @Update
+    suspend fun updateTask(task: StudyTaskEntity)
+
+    @Query("DELETE FROM study_tasks WHERE id = :taskId")
+    suspend fun deleteTask(taskId: Int)
+
+    @Query("DELETE FROM study_tasks WHERE roomId = :roomId")
+    suspend fun clearTasksForRoom(roomId: String)
 }

@@ -9,6 +9,7 @@ class StudySphereRepository(private val dao: StudySphereDao) {
     val allRoomsFlow: Flow<List<StudyRoomEntity>> = dao.getAllRoomsFlow()
     val sessionsFlow: Flow<List<ProductivitySessionEntity>> = dao.getProductivitySessionsFlow()
     val auditLogsFlow: Flow<List<AdminAuditLogEntity>> = dao.getAuditLogsFlow()
+    val allCommunityUpdatesFlow: Flow<List<CommunityUpdateEntity>> = dao.getAllCommunityUpdatesFlow()
 
     suspend fun getUserProgressDirect(id: String = "local_user"): UserProgressEntity? {
         return dao.getUserProgress(id)
@@ -16,6 +17,14 @@ class StudySphereRepository(private val dao: StudySphereDao) {
 
     suspend fun saveUserProgress(progress: UserProgressEntity) {
         dao.insertUserProgress(progress)
+    }
+
+    suspend fun insertCommunityUpdate(update: CommunityUpdateEntity) {
+        dao.insertCommunityUpdate(update)
+    }
+
+    suspend fun updateCommunityUpdate(update: CommunityUpdateEntity) {
+        dao.updateCommunityUpdate(update)
     }
 
     suspend fun createRoom(room: StudyRoomEntity) {
@@ -60,5 +69,25 @@ class StudySphereRepository(private val dao: StudySphereDao) {
 
     suspend fun saveAllUsers(users: List<UserProgressEntity>) {
         users.forEach { dao.insertUserProgress(it) }
+    }
+
+    fun getTasksForRoom(roomId: String): Flow<List<StudyTaskEntity>> {
+        return dao.getTasksForRoomFlow(roomId)
+    }
+
+    suspend fun addTask(task: StudyTaskEntity) {
+        dao.insertTask(task)
+    }
+
+    suspend fun updateTask(task: StudyTaskEntity) {
+        dao.updateTask(task)
+    }
+
+    suspend fun deleteTask(taskId: Int) {
+        dao.deleteTask(taskId)
+    }
+
+    suspend fun clearTasksForRoom(roomId: String) {
+        dao.clearTasksForRoom(roomId)
     }
 }

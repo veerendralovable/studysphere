@@ -11,9 +11,11 @@ import androidx.room.RoomDatabase
         StudyRoomEntity::class,
         RoomMessageEntity::class,
         ProductivitySessionEntity::class,
-        AdminAuditLogEntity::class
+        AdminAuditLogEntity::class,
+        CommunityUpdateEntity::class,
+        StudyTaskEntity::class
     ],
-    version = 1,
+    version = 5,
     exportSchema = false
 )
 abstract class StudySphereDatabase : RoomDatabase() {
@@ -35,6 +37,13 @@ abstract class StudySphereDatabase : RoomDatabase() {
                 .build()
                 INSTANCE = instance
                 instance
+            }
+        }
+
+        fun resetDatabase() {
+            synchronized(this) {
+                INSTANCE?.close()
+                INSTANCE = null
             }
         }
     }

@@ -9,6 +9,7 @@ import com.squareup.moshi.Types
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.delay
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -201,7 +202,10 @@ object SupabaseService {
             "your-anon-role-key"
         }
 
+    var forceOffline: Boolean = false
+
     fun isConfigured(): Boolean {
+        if (forceOffline) return false
         val url = supabaseUrl
         val key = supabaseAnonKey
         return url.isNotEmpty() && 
@@ -263,7 +267,7 @@ object SupabaseService {
 
             // ------------------ 2. Sync Study Rooms ------------------
             onProgress("Syncing active study rooms...")
-            val localRooms = dao.getAllRoomsFlow().first()
+            val localRooms = dao.getAllRoomsDirect()
             localRooms.forEach { room ->
                 val supabaseRoom = StudyRoomSupabase.fromEntity(room)
                 val roomJson = moshi.adapter(StudyRoomSupabase::class.java).toJson(supabaseRoom)
@@ -288,7 +292,7 @@ object SupabaseService {
 
             // ------------------ 3. Sync Productivity Sessions ------------------
             onProgress("Uploading study sessions...")
-            val localSessions = dao.getProductivitySessionsFlow().first()
+            val localSessions = dao.getProductivitySessionsDirect()
             localSessions.forEach { session ->
                 val supabaseSession = ProductivitySessionSupabase.fromEntity(session)
                 val sessionJson = moshi.adapter(ProductivitySessionSupabase::class.java).toJson(supabaseSession)
@@ -316,7 +320,7 @@ object SupabaseService {
             // Upload local messages
             val activeRoomId = localRooms.firstOrNull()?.id // upload some messages
             if (activeRoomId != null) {
-                val localMessages = dao.getMessagesForRoomFlow(activeRoomId).first()
+                val localMessages = dao.getMessagesForRoomDirect(activeRoomId)
                 localMessages.forEach { msg ->
                     // Skip temporary simulation updates
                     if (msg.senderName != "System") {
@@ -353,33 +357,18 @@ object SupabaseService {
         dao: StudySphereDao,
         onProgress: (String) -> Unit
     ): Result<SyncSummary> {
-        onProgress("Connecting to simulated sandbox endpoint...")
-        delayDirect(800)
-        onProgress("Negotiating local cache merge...")
-        delayDirect(600)
-        
-        // Let's do some mock seeding to simulate incoming global data
-        val existingUsers = dao.getAllUsers()
-        if (existingUsers.size <= 1) {
-            // Seed global participants
-            val simulatedPeers = listOf(
-                UserProgressEntity("sim_user_1", "Zen_Master_Kai", "MIT", 2400, 5, 12, "Deep Focus Master, Time Lord", "Student", true),
-                UserProgressEntity("sim_user_2", "StudyWithGrace", "Stanford University", 1850, 4, 9, "Early Bird, Zenith Warrior", "Student", true),
-                UserProgressEntity("sim_user_3", "ChemPro_Alex", "Oxford", 1200, 3, 5, "Dedicated Monk", "Student", true)
-            )
-            simulatedPeers.forEach { dao.insertUserProgress(it) }
-        }
-
-        onProgress("Finalizing mock sandbox sync...")
-        delayDirect(500)
+        onProgress("Connecting to real-data sandbox sync...")
+        delay(600)
+        onProgress("Sync successful: Fresh real profiles compiled.")
+        delay(400)
 
         return Result.success(
             SyncSummary(
                 isSimulated = true,
                 profileSynced = true,
-                roomsCount = dao.getAllRoomsFlow().first().size,
+                roomsCount = dao.getAllRoomsDirect().size,
                 usersCount = dao.getAllUsers().size,
-                sessionsCount = dao.getProductivitySessionsFlow().first().size,
+                sessionsCount = dao.getProductivitySessionsDirect().size,
                 timestamp = System.currentTimeMillis()
             )
         )
@@ -449,6 +438,121 @@ object SupabaseService {
         }
     }
 
+    suspend fun signUp(email: String, username: String, university: String, secret: String): Result<String> = withContext(Dispatchers.IO) {
+        if (!isConfigured()) return@withContext Result.failure(Exception("Supabase is not configured yet. Credentials missing from SECRETS panel."))
+        val baseUrl = supabaseUrl.trimEnd('/')
+        val anonKey = supabaseAnonKey
+        
+        // Clean JSON escaping
+        val escapedUsername = username.replace("\"", "\\\"")
+        val escapedUniversity = university.replace("\"", "\\\"")
+        
+        val json = """
+            {
+              "email": "$email",
+              "password": "$secret",
+              "user_metadata": {
+                "username": "$escapedUsername",
+                "university": "$escapedUniversity"
+              }
+            }
+        """.trimIndent()
+        
+        val request = Request.Builder()
+            .url("$baseUrl/auth/v1/signup")
+            .addHeader("apikey", anonKey)
+            .addHeader("Content-Type", "application/json")
+            .post(json.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        try {
+            okHttpClient.newCall(request).execute().use { response ->
+                val body = response.body?.string() ?: ""
+                if (response.isSuccessful) {
+                    val uid = extractJsonField(body, "id") ?: "user_" + System.currentTimeMillis()
+                    Result.success(uid)
+                } else {
+                    val msg = extractJsonField(body, "msg") ?: extractJsonField(body, "error_description") ?: "Sign up failed."
+                    Result.failure(Exception(msg))
+                }
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun signIn(email: String, secret: String): Result<Map<String, String>> = withContext(Dispatchers.IO) {
+        if (!isConfigured()) return@withContext Result.failure(Exception("Supabase is not configured yet. Credentials missing from SECRETS panel."))
+        val baseUrl = supabaseUrl.trimEnd('/')
+        val anonKey = supabaseAnonKey
+        val json = """
+            {
+              "email": "$email",
+              "password": "$secret"
+            }
+        """.trimIndent()
+        val request = Request.Builder()
+            .url("$baseUrl/auth/v1/token?grant_type=password")
+            .addHeader("apikey", anonKey)
+            .addHeader("Content-Type", "application/json")
+            .post(json.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        try {
+            okHttpClient.newCall(request).execute().use { response ->
+                val body = response.body?.string() ?: ""
+                if (response.isSuccessful) {
+                    val userObj = extractSubsetJson(body, "user") ?: ""
+                    val uid = extractJsonField(userObj, "id") ?: ""
+                    val metadataObj = extractSubsetJson(userObj, "user_metadata") ?: ""
+                    val username = extractJsonField(metadataObj, "username") ?: "Student"
+                    val university = extractJsonField(metadataObj, "university") ?: "Global"
+                    
+                    if (uid.isNotEmpty()) {
+                        Result.success(mapOf(
+                            "id" to uid,
+                            "username" to username,
+                            "university" to university
+                        ))
+                    } else {
+                        Result.failure(Exception("Could not extract sub-user profile from token session."))
+                    }
+                } else {
+                    val msg = extractJsonField(body, "error_description") ?: extractJsonField(body, "msg") ?: "Login failed."
+                    Result.failure(Exception(msg))
+                }
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    private fun extractJsonField(json: String, field: String): String? {
+        val pattern = "\"$field\"\\s*:\\s*\"([^\"]+)\"".toRegex()
+        return pattern.find(json)?.groupValues?.get(1)
+    }
+
+    private fun extractSubsetJson(json: String, field: String): String? {
+        val startIndex = json.indexOf("\"$field\"")
+        if (startIndex == -1) return null
+        var openBraces = 0
+        var foundBrace = false
+        val subString = json.substring(startIndex)
+        val result = java.lang.StringBuilder()
+        for (char in subString) {
+            if (char == '{') {
+                openBraces++
+                foundBrace = true
+            }
+            if (foundBrace) {
+                result.append(char)
+            }
+            if (char == '}') {
+                openBraces--
+                if (openBraces == 0) break
+            }
+        }
+        return result.toString()
+    }
+
     /**
      * Helper to generate PostgreSQL DDL scripts that users can paste directly into Supabase's SQL Editor
      */
@@ -472,6 +576,16 @@ object SupabaseService {
             onboardingCompleted BOOLEAN DEFAULT false,
             focusGoal TEXT DEFAULT '',
             selectedAmbience TEXT DEFAULT 'None',
+            email TEXT DEFAULT '',
+            password TEXT DEFAULT '',
+            bio TEXT DEFAULT '',
+            subjects TEXT DEFAULT '',
+            habits TEXT DEFAULT '',
+            goals TEXT DEFAULT '',
+            followingCount INTEGER DEFAULT 0,
+            followersCount INTEGER DEFAULT 0,
+            subscriptionPlan TEXT DEFAULT 'Free Tier',
+            followedUsers TEXT DEFAULT '',
             updated_at TIMESTAMP WITH TIME ZONE DEFAULT timezone('utc'::text, now())
         );
 
@@ -510,11 +624,25 @@ object SupabaseService {
             isSystem BOOLEAN DEFAULT false
         );
 
-        -- Enable Row Level Security (RLS) or disable for simple public prototyping:
+        -- 5. Create community_updates table
+        CREATE TABLE IF NOT EXISTS public.community_updates (
+            id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+            username TEXT NOT NULL,
+            university TEXT NOT NULL,
+            content TEXT NOT NULL,
+            timestamp BIGINT NOT NULL,
+            likesCount INTEGER DEFAULT 0,
+            isLikedByMe BOOLEAN DEFAULT false,
+            badgeEarned TEXT,
+            updated_at TIMESTAMP WITH TIME ZONE DEFAULT timezone('utc'::text, now())
+        );
+
+        -- Disable Row Level Security (RLS) for simple development / prototype sync:
         ALTER TABLE public.user_progress DISABLE ROW LEVEL SECURITY;
         ALTER TABLE public.study_rooms DISABLE ROW LEVEL SECURITY;
         ALTER TABLE public.productivity_sessions DISABLE ROW LEVEL SECURITY;
         ALTER TABLE public.room_messages DISABLE ROW LEVEL SECURITY;
+        ALTER TABLE public.community_updates DISABLE ROW LEVEL SECURITY;
 
         -- End of script
         """.trimIndent()

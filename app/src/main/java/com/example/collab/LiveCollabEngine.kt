@@ -1,131 +1,253 @@
 package com.example.collab
 
 import com.example.data.RoomMessageEntity
-import com.example.data.UserProgressEntity
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.random.Random
 
 data class CollabMember(
+    val id: String,
     val name: String,
     val university: String,
     val isOnline: Boolean,
     val actionState: String, // "Focusing 🗲", "Cozy break ☕", "Idle", "Joined"
     val level: Int,
     val streak: Int,
-    val xp: Int
+    val xp: Int,
+    val currentTask: String = "Reviewing general notes",
+    val avatarEmoji: String = "📚",
+    val cameraOn: Boolean = true,
+    val isHandRaised: Boolean = false,
+    val isWaved: Boolean = false,
+    val isNudged: Boolean = false,
+    val gradientIndex: Int = 0
 )
 
 class LiveCollabEngine(
     private val onNewMessage: (RoomMessageEntity) -> Unit,
     private val onParticipantCountChanged: (String, Int) -> Unit
 ) {
-    private val coroutineScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
-    private var simulationJob: Job? = null
-
     private val _members = MutableStateFlow<List<CollabMember>>(emptyList())
     val members: StateFlow<List<CollabMember>> = _members
 
-    private val poolOfStudents = listOf(
-        CollabMember("Kavya", "IIT Bombay", true, "Joined", 4, 12, 450),
-        CollabMember("Emma", "Oxford", true, "Idle", 3, 5, 290),
-        CollabMember("Sora", "Tokyo University", true, "Focusing 🗲", 6, 21, 980),
-        CollabMember("Mateo", "Universidad de Buenos Aires", true, "Cozy break ☕", 2, 3, 150),
-        CollabMember("Siddharth", "IISc Bangalore", true, "Focusing 🗲", 5, 15, 620),
-        CollabMember("Ji-eun", "Seoul National", true, "Idle", 7, 30, 1400),
-        CollabMember("William", "Cambridge", true, "Joined", 3, 8, 380),
-        CollabMember("Chloe", "Sorbonne", true, "Focusing 🗲", 4, 10, 510)
-    )
+    private var simulationScope: CoroutineScope? = null
+    private var activeRoomId: String? = null
 
-    private val simulatedComments = listOf(
-        "Let's focus up guys, this exam won't study itself! 🚀",
-        "Just finished my dynamic programming question, taking a 5 min break. ☕",
-        "The Rain ambience is absolute gold, highly recommend!",
-        "Struggling slightly with Quantum Mechanics today but StudySphere keeping me in the zone.",
-        "Joined from the library! Happy focusing everyone. 📚",
-        "Let's level up together! Hit that start button!",
-        "Awesome streak Sora! Keep it rolling! ⭐",
-        "Perfect time for Pomodoro, let's go!"
+    // Predefined simulated peers with rich StudyStream profiles
+    private val availablePeers = listOf(
+        CollabMember(
+            id = "peer_emily",
+            name = "Emily Watson",
+            university = "Oxford University",
+            isOnline = true,
+            actionState = "Focusing 🗲",
+            level = 14,
+            streak = 12,
+            xp = 2400,
+            currentTask = "Solving Organic Chemistry exercises 🧪",
+            avatarEmoji = "👩‍🔬",
+            cameraOn = true,
+            gradientIndex = 0
+        ),
+        CollabMember(
+            id = "peer_kaito",
+            name = "Kaito Tanaka",
+            university = "Kyoto University",
+            isOnline = true,
+            actionState = "Focusing 🗲",
+            level = 22,
+            streak = 45,
+            xp = 6800,
+            currentTask = "Refactoring Rust compiler components 💻",
+            avatarEmoji = "🧑‍💻",
+            cameraOn = true,
+            gradientIndex = 1
+        ),
+        CollabMember(
+            id = "peer_mateo",
+            name = "Mateo Silva",
+            university = "Univ of São Paulo",
+            isOnline = true,
+            actionState = "Cozy break ☕",
+            level = 8,
+            streak = 5,
+            xp = 1200,
+            currentTask = "Sketching architectural perspective layout 📐",
+            avatarEmoji = "🎨",
+            cameraOn = false,
+            gradientIndex = 2
+        ),
+        CollabMember(
+            id = "peer_aria",
+            name = "Aria Vance",
+            university = "Stanford University",
+            isOnline = true,
+            actionState = "Focusing 🗲",
+            level = 18,
+            streak = 19,
+            xp = 4100,
+            currentTask = "Analyzing neural net training parameters 🔬",
+            avatarEmoji = "🧬",
+            cameraOn = true,
+            gradientIndex = 3
+        ),
+        CollabMember(
+            id = "peer_zoe",
+            name = "Zoe Dubois",
+            university = "Sorbonne University",
+            isOnline = true,
+            actionState = "Focusing 🗲",
+            level = 11,
+            streak = 8,
+            xp = 1900,
+            currentTask = "Drafting 18th-century French philosophy paper ✍️",
+            avatarEmoji = "📚",
+            cameraOn = true,
+            gradientIndex = 4
+        )
     )
 
     fun startSimulation(roomId: String) {
         stopSimulation()
-        _members.value = poolOfStudents.shuffled().take(Random.nextInt(3, 6))
-        onParticipantCountChanged(roomId, _members.value.size + 1) // +1 for the self user
+        activeRoomId = roomId
 
-        simulationJob = coroutineScope.launch {
+        // Start with 3 active co-studyers
+        val initialPeers = availablePeers.shuffled().take(3).map { it.copy(isOnline = true) }
+        _members.value = initialPeers
+
+        // Notify room that peers have joined
+        onParticipantCountChanged(roomId, initialPeers.size + 1) // +1 for the actual user
+
+        simulationScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        simulationScope?.launch {
+            // Welcome log for other students inside the feed
+            delay(1000)
+            initialPeers.forEach { peer ->
+                onNewMessage(
+                    RoomMessageEntity(
+                        roomId = roomId,
+                        senderName = "System",
+                        message = "👤 ${peer.name} (${peer.university}) joined the study room.",
+                        isSystem = true
+                    )
+                )
+                delay(800)
+            }
+
+            // Interactive simulation ticker
             while (isActive) {
-                delay(Random.nextLong(15000, 25000)) // message or action update every 15-25 seconds
-                if (!isActive) break
-
+                delay(25000) // Trigger an action every 25 seconds
                 val currentList = _members.value.toMutableList()
                 if (currentList.isEmpty()) continue
 
-                val actionChoice = Random.nextInt(0, 4)
-                val targetIndex = Random.nextInt(0, currentList.size)
-                val targetUser = currentList[targetIndex]
+                val randomIndex = Random.nextInt(currentList.size)
+                val targetPeer = currentList[randomIndex]
 
-                when (actionChoice) {
+                // Random interaction event
+                when (Random.nextInt(5)) {
                     0 -> {
-                        // User changes status
-                        val states = listOf("Focusing 🗲", "Cozy break ☕", "Idle")
-                        val newState = states.filter { it != targetUser.actionState }.random()
-                        currentList[targetIndex] = targetUser.copy(actionState = newState)
+                        // Toggle camera feed state
+                        val newCam = !targetPeer.cameraOn
+                        val updatedState = targetPeer.copy(cameraOn = newCam)
+                        currentList[randomIndex] = updatedState
                         _members.value = currentList
-
-                        val activityMsg = RoomMessageEntity(
-                            roomId = roomId,
-                            senderName = "System",
-                            message = "${targetUser.name} is now $newState",
-                            isSystem = true
-                        )
-                        onNewMessage(activityMsg)
                     }
                     1 -> {
-                        // User leaves
-                        currentList.removeAt(targetIndex)
+                        // Shift action state (Focusing <> Break)
+                        val states = listOf("Focusing 🗲", "Cozy break ☕", "Idle 💤")
+                        val newAction = states.filter { it != targetPeer.actionState }.random()
+                        val newTask = when (newAction) {
+                            "Focusing 🗲" -> listOf(
+                                "Solving math workbook Chapter 5 📊",
+                                "Reviewing high-yield pathology cards 🩺",
+                                "Writing research paper executive summary ✍️",
+                                "Anki card review sprint 🧠"
+                            ).random()
+                            "Cozy break ☕" -> "Drinking green tea & resting eyes 🍵"
+                            else -> "Stretching & refilling workspace water bottle 💧"
+                        }
+                        val updatedState = targetPeer.copy(actionState = newAction, currentTask = newTask)
+                        currentList[randomIndex] = updatedState
                         _members.value = currentList
-                        onParticipantCountChanged(roomId, currentList.size + 1)
 
-                        val leaveMsg = RoomMessageEntity(
-                            roomId = roomId,
-                            senderName = "System",
-                            message = "${targetUser.name} left the study room",
-                            isSystem = true
+                        // Post update to chat
+                        onNewMessage(
+                            RoomMessageEntity(
+                                roomId = roomId,
+                                senderName = targetPeer.name,
+                                message = if (newAction == "Focusing 🗲") {
+                                    "Going into deep focus mode for: $newTask 🎯"
+                                } else {
+                                    "Taking a quick break! Rest is key to retention. ☕"
+                                },
+                                isSystem = false
+                            )
                         )
-                        onNewMessage(leaveMsg)
                     }
                     2 -> {
-                        // Someone new joins
-                        val remainingPool = poolOfStudents.filter { member -> 
-                            currentList.none { it.name == member.name } 
-                        }
-                        if (remainingPool.isNotEmpty()) {
-                            val newcomer = remainingPool.random().copy(actionState = "Joined")
-                            currentList.add(newcomer)
-                            _members.value = currentList
-                            onParticipantCountChanged(roomId, currentList.size + 1)
+                        // Peer peer achievements
+                        val currentXp = targetPeer.xp + 50
+                        val completedTask = targetPeer.currentTask
+                        val updatedState = targetPeer.copy(xp = currentXp, currentTask = "Choosing next task... 📋")
+                        currentList[randomIndex] = updatedState
+                        _members.value = currentList
 
-                            val joinMsg = RoomMessageEntity(
+                        onNewMessage(
+                            RoomMessageEntity(
                                 roomId = roomId,
                                 senderName = "System",
-                                message = "${newcomer.name} joined from ${newcomer.university}! 👋",
+                                message = "🏆 ${targetPeer.name} finished task: \"$completedTask\" and gained +50 XP!",
                                 isSystem = true
                             )
-                            onNewMessage(joinMsg)
-                        }
+                        )
+
+                        delay(1200)
+                        onNewMessage(
+                            RoomMessageEntity(
+                                roomId = roomId,
+                                senderName = targetPeer.name,
+                                message = "Completed that block! Feels incredible. Let's stay disciplined everyone! 🙌",
+                                isSystem = false
+                            )
+                        )
                     }
                     3 -> {
-                        // Message posted
-                        val msgText = simulatedComments.random()
-                        val chatMsg = RoomMessageEntity(
-                            roomId = roomId,
-                            senderName = targetUser.name,
-                            message = msgText,
-                            isSystem = false
+                        // Friendly encouragement messages
+                        val inspirations = listOf(
+                            "Consistency beats intensity! We got this. 💪",
+                            "Remember to sit straight and stay hydrated! 🥤",
+                            "Perfect session to lock in our learnings today! 🔥",
+                            "Loving the lofi vibes in here. Total focus flow."
                         )
-                        onNewMessage(chatMsg)
+                        onNewMessage(
+                            RoomMessageEntity(
+                                roomId = roomId,
+                                senderName = targetPeer.name,
+                                message = inspirations.random(),
+                                isSystem = false
+                            )
+                        )
+                    }
+                    4 -> {
+                        // Toggle hand raised state
+                        val newHand = !targetPeer.isHandRaised
+                        val updatedState = targetPeer.copy(isHandRaised = newHand)
+                        currentList[randomIndex] = updatedState
+                        _members.value = currentList
+
+                        onNewMessage(
+                            RoomMessageEntity(
+                                roomId = roomId,
+                                senderName = "System",
+                                message = if (newHand) {
+                                    "✋ ${targetPeer.name} raised their hand in the session!"
+                                } else {
+                                    "🤚 ${targetPeer.name} lowered their hand."
+                                },
+                                isSystem = true
+                            )
+                        )
                     }
                 }
             }
@@ -133,22 +255,142 @@ class LiveCollabEngine(
     }
 
     fun stopSimulation() {
-        simulationJob?.cancel()
-        simulationJob = null
+        simulationScope?.cancel()
+        simulationScope = null
+        _members.value = emptyList()
+        activeRoomId = null
     }
 
+    // Force random peer or any peer to make a system-triggered action
     fun forceMemberAction(roomId: String, actionText: String) {
-        coroutineScope.launch {
-            val membersList = _members.value
-            if (membersList.isNotEmpty()) {
-                val member = membersList.random()
-                val chatMsg = RoomMessageEntity(
-                    roomId = roomId,
-                    senderName = member.name,
-                    message = actionText,
-                    isSystem = false
+        val current = _members.value
+        val sender = if (current.isNotEmpty()) {
+            current.random().name
+        } else {
+            "Co-Study Buddy"
+        }
+        onNewMessage(
+            RoomMessageEntity(
+                roomId = roomId,
+                senderName = sender,
+                message = actionText,
+                isSystem = false
+            )
+        )
+    }
+
+    // Interactive social features!
+    fun sendWaveToPeer(peerId: String, senderName: String) {
+        val currentList = _members.value.toMutableList()
+        val index = currentList.indexOfFirst { it.id == peerId }
+        if (index != -1) {
+            val peer = currentList[index]
+            currentList[index] = peer.copy(isWaved = true)
+            _members.value = currentList
+
+            activeRoomId?.let { rId ->
+                // Visual system broadcast
+                onNewMessage(
+                    RoomMessageEntity(
+                        roomId = rId,
+                        senderName = "System",
+                        message = "👋 You waved friendlily to ${peer.name}!",
+                        isSystem = true
+                    )
                 )
-                onNewMessage(chatMsg)
+
+                // Simulated delayed reply
+                simulationScope?.launch {
+                    delay(1200)
+                    val greetingsReply = listOf(
+                        "👋 Hey $senderName! Awesome seeing you here, let's crush our goals today!",
+                        "👋 Hello $senderName! Sending great study focus vibes your way! ⭐",
+                        "👋 Good session $senderName! Thanks for the wave!"
+                    )
+                    onNewMessage(
+                        RoomMessageEntity(
+                            roomId = rId,
+                            senderName = peer.name,
+                            message = greetingsReply.random(),
+                            isSystem = false
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun sendNudgeToPeer(peerId: String, senderName: String) {
+        val currentList = _members.value.toMutableList()
+        val index = currentList.indexOfFirst { it.id == peerId }
+        if (index != -1) {
+            val peer = currentList[index]
+            currentList[index] = peer.copy(isNudged = true, actionState = "Focusing 🗲")
+            _members.value = currentList
+
+            activeRoomId?.let { rId ->
+                onNewMessage(
+                    RoomMessageEntity(
+                        roomId = rId,
+                        senderName = "System",
+                        message = "🎯 You nudged ${peer.name} to focus!",
+                        isSystem = true
+                    )
+                )
+
+                simulationScope?.launch {
+                    delay(1200)
+                    val nudgeReply = listOf(
+                        "🎯 Oops, caught red-handed! 😂 Putting my phone on silent now! Back to study flow! 📚",
+                        "🎯 Thanks $senderName! Time to lock back in. Appreciated!",
+                        "🎯 Super focused now! Let's hit that Pomodoro interval together! ⏱️"
+                    )
+                    onNewMessage(
+                        RoomMessageEntity(
+                            roomId = rId,
+                            senderName = peer.name,
+                            message = nudgeReply.random(),
+                            isSystem = false
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun sendPraiseToPeer(peerId: String, senderName: String) {
+        val currentList = _members.value.toMutableList()
+        val index = currentList.indexOfFirst { it.id == peerId }
+        if (index != -1) {
+            val peer = currentList[index]
+            _members.value = currentList
+
+            activeRoomId?.let { rId ->
+                onNewMessage(
+                    RoomMessageEntity(
+                        roomId = rId,
+                        senderName = "System",
+                        message = "🌟 You sent motivational appreciation to ${peer.name}!",
+                        isSystem = true
+                    )
+                )
+
+                simulationScope?.launch {
+                    delay(1200)
+                    val praiseReply = listOf(
+                        "🌟 Aww thank you so much, $senderName! You just made my day! 😭🙌",
+                        "🌟 Encouragement received! Let's maintain this amazing study chain! 🔥",
+                        "🌟 Studying alongside amazing peers like you makes this so much easier!"
+                    )
+                    onNewMessage(
+                        RoomMessageEntity(
+                            roomId = rId,
+                            senderName = peer.name,
+                            message = praiseReply.random(),
+                            isSystem = false
+                        )
+                    )
+                }
             }
         }
     }
